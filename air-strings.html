@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>أوتار في الهواء</title>
+<style>
+body{margin:0;background:#0d0e11;color:#eee;font-family:sans-serif;text-align:center}
+canvas{max-width:100%;max-height:85vh}
+button{font-size:18px;padding:10px 20px;margin:8px;border-radius:8px;border:0}
+</style>
+</head>
+<body>
+<button id="start">ابدأ</button><button id="clear">امسح الأوتار</button>
+<div id="msg">اقرص بيديك الاثنتين متقاربتين ثم أبعدهما لصنع وتر، ثم اعزف بسبابتك</div>
+<canvas id="c"></canvas>
+<video id="v" playsinline muted style="display:none"></video>
+<script type="module">
+import {HandLandmarker, FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+const $ = id => document.getElementById(id);
+const v = $("v"), c = $("c"), g = c.getContext("2d");
+const BONES = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],[9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
+const NOTES = [["C3",130.8],["D3",146.8],["E3",164.8],["G3",196],["A3",220],["C4",261.6],["D4",293.7],["E4",329.6],["G4",392],["A4",440],["C5",523.3],["D5",587.3],["E5",659.3],["G5",784],["A5",880]];
+const COLORS = ["#c9b8ff","#ffd27a","#ff9ae0","#8fe8ff"];
+let strings = [], sparks = [], draft = null, pinched = [false,false], prevTips = [], lm, ac, last = -1;
+
+$("clear").onclick = () => { strings = []; };
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  try {
+    ac = ac || new AudioContext(); await ac.resume();
+    $("msg").textContent = "جاري التحميل...";
+    const files = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm");
+    lm = await HandLandmarker.createFromOptions(files, {
+      baseOptions:{modelAssetPath:"https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"},
+      runningMode:"VIDEO", numHands:2});
+    v.srcObject = await navigator.mediaDevices.getUserMedia({video:{width:1280,height:720,facingMode:"user"}});
+    await v.play();
+    c.width = v.videoWidth; c.height = v.videoHeight;
+    $("msg").textContent = "اقرص بيديك متقاربتين ثم أبعدهما، ثم اعزف بسبابتك";
+    requestAnimationFrame(loop);
+  } catch (e) { $("msg").textContent = "خطأ: " + e.message; $("start").disabled = false; }
+};
+
+// Karplus-Strong plucked string synthesis
+function pluck(freq){
+  const sr = ac.sampleRate, n = Math.round(sr / freq), buf = ac.createBuffer(1, sr * 2, sr), d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = i < n ? Math.random() * 2 - 1 : 0.498 * (d[i-n] + d[i-n+1]);
+  const src = ac.createBufferSource(), gain = ac.createGain();
+  gain.gain.value = 0.5; src.buffer = buf; src.connect(gain).connect(ac.destination); src.start();
+}
+const dist = (a,b) => Math.hypot(a.x-b.x, a.y-b.y);
+const noteFor = len => NOTES[Math.round((1 - Math.min(len / c.width, 1)) * (NOTES.length - 1))];
+function crosses(p,q,a,b){
+  const side = (o,x,y) => Math.sign((x.x-o.x)*(y.y-o.y) - (x.y-o.y)*(y.x-o.x));
+  return side(p,q,a) !== side(p,q,b) && side(a,b,p) !== side(a,b,q);
+}
+function line(a,b,color,width){ g.strokeStyle = color; g.lineWidth = width; g.beginPath(); g.moveTo(a.x,a.y); g.lineTo(b.x,b.y); g.stroke(); }
+function drawString(s, t){
+  const age = (t - s.hit) / 1000, amp = 18 * Math.exp(-age * 3);
+  const dx = s.b.x - s.a.x, dy = s.b.y - s.a.y, L = Math.hypot(dx,dy) || 1;
+  g.shadowColor = s.color; g.shadowBlur = 20; g.strokeStyle = "#fff"; g.lineWidth = 4; g.beginPath();
+  for (let i = 0; i <= 40; i++){
+    const u = i / 40, o = amp * Math.sin(Math.PI * u) * Math.sin(t / 15);
+    g.lineTo(s.a.x + dx*u - dy/L*o, s.a.y + dy*u + dx/L*o);
+  }
+  g.stroke(); g.shadowBlur = 0; g.fillStyle = "#fff"; g.font = "22px monospace";
+  g.fillText(s.note[0], s.a.x + dx/2, s.a.y + dy/2 - 10);
+}
+
+function loop(t){
+  requestAnimationFrame(loop);
+  if (v.currentTime === last) return;
+  last = v.currentTime;
+  const res = lm.detectForVideo(v, performance.now());
+  g.save(); g.translate(c.width,0); g.scale(-1,1); g.drawImage(v,0,0); g.restore();
+  // mirrored points, sorted left to right so each hand keeps its index
+  const hands = res.landmarks.map(h => h.map(p => ({x:(1-p.x)*c.width, y:p.y*c.height})))
+    .sort((a,b) => a[0].x - b[0].x);
+  const pinches = hands.map((h,i) => {
+    const r = dist(h[4],h[8]) / dist(h[0],h[9]);
+    pinched[i] = pinched[i] ? r < 0.5 : r < 0.3;
+    return {on:pinched[i], x:(h[4].x+h[8].x)/2, y:(h[4].y+h[8].y)/2};
+  });
+  const both = pinches.length === 2 && pinches[0].on && pinches[1].on;
+  if (both){
+    const [a,b] = pinches;
+    if (!draft && dist(a,b) < c.width * 0.15) draft = {hit:-1e9, color:COLORS[strings.length % COLORS.length]};
+    if (draft) Object.assign(draft, {a, b, note:noteFor(dist(a,b))});
+  } else if (draft){
+    if (dist(draft.a, draft.b) > c.width * 0.15){
+      draft.hit = t; strings.push(draft); pluck(draft.note[1]);
+      if (strings.length > 8) strings.shift();
+    }
+    draft = null;
+  }
+  hands.forEach((h,i) => {
+    const tip = h[8], prev = prevTips[i];
+    if (prev && !pinches[i].on && dist(prev,tip) < c.width * 0.3)
+      for (const s of strings)
+        if (t - s.hit > 200 && crosses(prev,tip,s.a,s.b)){
+          s.hit = t; pluck(s.note[1]);
+          for (let k = 0; k < 30; k++) sparks.push({x:tip.x, y:tip.y, vx:(Math.random()-.5)*10, vy:(Math.random()-.5)*10, life:1, color:s.color});
+        }
+    BONES.forEach(([a,b]) => line(h[a],h[b],"#ff3040",3));
+    g.fillStyle = "#9f3";
+    h.forEach(p => { g.beginPath(); g.arc(p.x,p.y,5,0,7); g.fill(); });
+  });
+  prevTips = hands.map(h => h[8]);
+  strings.forEach(s => drawString(s,t));
+  if (draft) drawString(draft,t);
+  sparks = sparks.filter(p => (p.life -= 0.03) > 0);
+  for (const p of sparks){ p.x += p.vx; p.y += p.vy; g.globalAlpha = p.life; g.fillStyle = p.color; g.fillRect(p.x,p.y,4,4); }
+  g.globalAlpha = 1;
+}
+</script>
+</body>
+</html>
